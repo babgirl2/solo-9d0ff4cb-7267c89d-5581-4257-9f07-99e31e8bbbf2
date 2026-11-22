@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from .engine import CANCELLED, COMPLETED, BatchEngine, Request
+from .engine import CANCELLED, BatchEngine, Request, RequestSnapshot
 from .model import TinyRNN, tokenize_text
 
 
@@ -33,6 +33,9 @@ class RequestDetail(RequestSummary):
     generated_token_ids: list[int]
     generated_tokens: list[str]
     started_round: int | None
+    last_round: int | None = Field(
+        None, description="最近一次生效的轮次；状态/停止原因/词元数均出自这一轮发布"
+    )
     error: str | None
 
 
@@ -40,6 +43,8 @@ class CancelResponse(BaseModel):
     id: str
     cancelled: bool
     status: str
+    stop_reason: str | None = Field(None, description="取消生效后的停止原因，正常为 cancelled")
+    applied: bool = Field(..., description="取消是否已在本响应中生效")
 
 
 class RoundView(BaseModel):
@@ -47,23 +52,28 @@ class RoundView(BaseModel):
     batch_size: int
     request_ids: list[str]
     sampled: dict[str, int]
+    adopted: dict[str, bool] = Field(
+        ..., description="本轮抽样的词元是否已采纳进结果；false 表示该请求的取消已在本轮生效"
+    )
     finished: dict[str, str]
     admitted: list[str] = Field(..., description="本轮收尾时准入、下一轮开始运行的请求 id")
 
 
-def _detail(req: Request, model: TinyRNN) -> RequestDetail:
+def _detail(snap: RequestSnapshot) -> RequestDetail:
+    """把引擎快照转成响应模型；所有字段同源，不做二次读取。"""
     return RequestDetail(
-        id=req.id,
-        prompt=req.prompt,
-        seed=req.seed,
-        max_tokens=req.max_tokens,
-        status=req.status,
-        stop_reason=req.stop_reason,
-        n_generated=req.n_generated,
-        generated_token_ids=list(req.generated),
-        generated_tokens=[model.decode(t) for t in req.generated],
-        started_round=req.started_round,
-        error=req.error,
+        id=snap.id,
+        prompt=snap.prompt,
+        seed=snap.seed,
+        max_tokens=snap.max_tokens,
+        status=snap.status,
+        stop_reason=snap.stop_reason,
+        n_generated=snap.n_generated,
+        generated_token_ids=list(snap.generated),
+        generated_tokens=list(snap.generated_tokens),
+        started_round=snap.started_round,
+        last_round=snap.last_round,
+        error=snap.error,
     )
 
 
@@ -104,7 +114,6 @@ def create_request(body: CreateRequest) -> RequestDetail:
             detail="prompt must contain at least one alphanumeric word",
         )
     engine: BatchEngine = app.state.engine
-    model: TinyRNN = app.state.model
     req = Request(
         id=uuid.uuid4().hex,
         prompt=body.prompt,
@@ -112,48 +121,64 @@ def create_request(body: CreateRequest) -> RequestDetail:
         max_tokens=body.max_tokens,
     )
     engine.submit(req)
-    return _detail(req, model)
+    snap = engine.get(req.id)
+    if snap is None:  # pragma: no cover - 刚提交的请求必然存在
+        raise HTTPException(status_code=500, detail="request vanished after submit")
+    return _detail(snap)
+
 
 @app.get("/requests", response_model=list[RequestSummary], tags=["requests"])
 def list_requests() -> list[RequestSummary]:
     engine: BatchEngine = app.state.engine
-    model: TinyRNN = app.state.model
-    out = []
-    for rid in engine.snapshot_ids():
-        req = engine.get(rid)
-        if req is not None:
-            d = _detail(req, model)
-            out.append(
-                RequestSummary(**d.model_dump(exclude={"generated_token_ids", "generated_tokens", "started_round", "error"})),
-            )
-    return out
+    return [
+        RequestSummary(
+            id=snap.id,
+            prompt=snap.prompt,
+            seed=snap.seed,
+            max_tokens=snap.max_tokens,
+            status=snap.status,
+            stop_reason=snap.stop_reason,
+            n_generated=snap.n_generated,
+        )
+        for snap in engine.list_snapshots()
+    ]
 
 
 @app.get("/requests/{request_id}", response_model=RequestDetail, tags=["requests"])
 def get_request(request_id: str) -> RequestDetail:
     engine: BatchEngine = app.state.engine
-    model: TinyRNN = app.state.model
-    req = engine.get(request_id)
-    if req is None:
+    snap = engine.get(request_id)
+    if snap is None:
         raise HTTPException(status_code=404, detail="request not found")
-    return _detail(req, model)
+    return _detail(snap)
 
 
 @app.post("/requests/{request_id}/cancel", response_model=CancelResponse, tags=["requests"])
 def cancel_request(request_id: str) -> CancelResponse:
     engine: BatchEngine = app.state.engine
-    req = engine.get(request_id)
-    if req is None:
+    snap = engine.get(request_id)
+    if snap is None:
         raise HTTPException(status_code=404, detail="request not found")
     accepted = engine.request_cancel(request_id)
     if not accepted:
-        raise HTTPException(
-            status_code=409,
-            detail=f"request already in terminal state: {req.status}/{req.stop_reason}",
+        # 重新读取终态快照，避免报出受理前的旧状态
+        snap = engine.get(request_id)
+        detail = (
+            f"request already in terminal state: {snap.status}/{snap.stop_reason}"
+            if snap is not None
+            else "request not found"
         )
-    engine.wait_terminal(request_id, timeout=5.0)
-    req = engine.get(request_id)
-    return CancelResponse(id=request_id, cancelled=True, status=req.status)
+        raise HTTPException(status_code=409, detail=detail)
+    final = engine.wait_cancel_applied(request_id, timeout=5.0)
+    if final is None:  # pragma: no cover - 已受理的取消必然在有限轮内生效
+        raise HTTPException(status_code=500, detail="cancel accepted but request vanished")
+    return CancelResponse(
+        id=request_id,
+        cancelled=True,
+        status=final.status,
+        stop_reason=final.stop_reason,
+        applied=final.status == CANCELLED,
+    )
 
 
 @app.get("/rounds", response_model=list[RoundView], tags=["rounds"])
@@ -165,6 +190,7 @@ def recent_rounds(limit: int = 20) -> list[RoundView]:
             batch_size=rec.batch_size,
             request_ids=rec.request_ids,
             sampled=rec.sampled,
+            adopted=rec.adopted,
             finished=rec.finished,
             admitted=rec.admitted,
         )

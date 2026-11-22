@@ -8,6 +8,11 @@
   自己的生成轮次推进，与同批其他请求无关，因此独跑与混合组批等价。
 - 取消由后台线程外的调用方提交；引擎在每轮边界统一受理，一旦受理，
   状态终态为 cancelled，不可能再变成 completed。
+- **原子发布**：前向与抽样在锁外完成后，本轮“采纳的词元、状态、停止原因、
+  轮次记录、补位”在同一临界区内一次性生效。对外查询只返回该临界区内
+  构造的不可变快照，因此客户端不会先看到某个词元、随后又被撤回，也不会
+  看到 ``n_generated`` 与词元列表对不上。本轮结果生效前受理的取消会丢弃
+  本轮候选词元，只保留此前已生成的词元；同批其他请求照常推进。
 """
 
 from __future__ import annotations
@@ -45,20 +50,54 @@ class Request:
     error: str | None = None
     created_at: float = field(default_factory=time.time)
     started_round: int | None = None  # 首个实际运行的引擎轮次
+    last_round: int | None = None     # 最近一次生效的轮次（词元采纳/取消/结束）
 
     @property
     def n_generated(self) -> int:
         return len(self.generated)
 
 
-@dataclass
+@dataclass(frozen=True)
 class RoundRecord:
+    """一轮组批的不可变记录。
+
+    ``sampled`` 是本轮为每个在批请求抽样得到的候选词元；``adopted`` 标明该
+    候选是否真正追加进请求结果（取消在本轮结果生效前被受理时为 False）。
+    记录在引擎锁内与请求状态、词元列表同一临界区发布，因此 ``/rounds``
+    不会看到“半轮”状态。
+    """
+
     round: int
     request_ids: list[str]
     sampled: dict[str, int]
+    adopted: dict[str, bool]
     finished: dict[str, str]  # request_id -> stop_reason
     admitted: list[str]
     batch_size: int
+
+
+@dataclass(frozen=True)
+class RequestSnapshot:
+    """请求在某一时刻的一致快照（字段均出自同一把锁内）。
+
+    ``n_generated`` 由 ``generated`` 推导，二者不可能对不上。
+    """
+
+    id: str
+    prompt: str
+    seed: int
+    max_tokens: int
+    status: str
+    stop_reason: str | None
+    generated: list[int]
+    generated_tokens: list[str]
+    started_round: int | None
+    last_round: int | None
+    error: str | None
+
+    @property
+    def n_generated(self) -> int:
+        return len(self.generated)
 
 
 class BatchEngine:
@@ -125,22 +164,64 @@ class BatchEngine:
         """提交取消请求。返回 True 表示本次调用受理了取消。
 
         已处于终态（completed/cancelled/failed）的请求无法再取消。
+        排队中的请求立即生效（不产生任何词元、不进批）；在批请求的取消
+        记录到下一轮边界，在本轮结果发布时统一生效。
         """
         with self._cv:
             req = self._requests.get(request_id)
             if req is None or req.status in (COMPLETED, CANCELLED, FAILED):
                 return False
+            if req.status == QUEUED:
+                # 排队中：立即终态并移出队列，客户端无需等到队首
+                try:
+                    self._queue.remove(request_id)
+                except ValueError:
+                    pass
+                req.status = CANCELLED
+                req.stop_reason = "cancelled"
+                self._cv.notify_all()
+                return True
             self._cancel.add(request_id)
             self._cv.notify_all()
             return True
 
-    def get(self, request_id: str) -> Request | None:
+    def get(self, request_id: str) -> RequestSnapshot | None:
+        """返回请求的一致快照；未找到时为 None。
+
+        状态、停止原因、词元列表在同一临界区内复制，调用方永远不会观察到
+        引擎线程“抽样后、发布前”的中间态。
+        """
         with self._lock:
-            return self._requests.get(request_id)
+            req = self._requests.get(request_id)
+            if req is None:
+                return None
+            return self._snapshot_locked(req)
 
     def snapshot_ids(self) -> list[str]:
         with self._lock:
             return list(self._requests.keys())
+
+    def list_snapshots(self) -> list[RequestSnapshot]:
+        """按提交顺序返回全部请求的一致快照（同一锁内一次性复制）。"""
+        with self._lock:
+            return [self._snapshot_locked(req) for req in self._requests.values()]
+
+    def _snapshot_locked(self, req: Request) -> RequestSnapshot:
+        """在锁内把请求复制成不可变快照（解码也只读模型注册表）。"""
+        token_ids = list(req.generated)
+        return RequestSnapshot(
+            id=req.id,
+            prompt=req.prompt,
+            seed=req.seed,
+            max_tokens=req.max_tokens,
+            status=req.status,
+            stop_reason=req.stop_reason,
+            generated=token_ids,
+            generated_tokens=[self.model.decode(t) for t in token_ids],
+            started_round=req.started_round,
+            last_round=req.last_round,
+            error=req.error,
+        )
 
     def recent_rounds(self, limit: int = 20) -> list[RoundRecord]:
         with self._lock:
@@ -152,16 +233,37 @@ class BatchEngine:
         with self._lock:
             self._round_log.clear()
 
-    def wait_terminal(self, request_id: str, timeout: float | None = None) -> Request | None:
+    def wait_terminal(self, request_id: str, timeout: float | None = None) -> RequestSnapshot | None:
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._cv:
             while True:
                 req = self._requests.get(request_id)
                 if req is not None and req.status in (COMPLETED, CANCELLED, FAILED):
-                    return req
+                    return self._snapshot_locked(req)
                 remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
                 if remaining == 0.0:
-                    return req
+                    return None if req is None else self._snapshot_locked(req)
+                self._cv.wait(timeout=remaining)
+
+    def wait_cancel_applied(self, request_id: str, timeout: float | None = None) -> RequestSnapshot | None:
+        """等待已受理的取消生效，返回生效后的快照。
+
+        受理语义：
+        - 排队中提交取消：立即生效，返回即可；
+        - 在批提交取消：等待本轮结果发布时统一生效（``_cancel`` 被消费）。
+        超时仍未生效时返回当前快照，调用方可据 ``status`` 判断。
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._cv:
+            while True:
+                req = self._requests.get(request_id)
+                if req is None:
+                    return None
+                if req.status in (COMPLETED, CANCELLED, FAILED) or request_id not in self._cancel:
+                    return self._snapshot_locked(req)
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                if remaining == 0.0:
+                    return self._snapshot_locked(req)
                 self._cv.wait(timeout=remaining)
 
     # ---------- 引擎主循环（单后台线程） ----------
@@ -188,20 +290,22 @@ class BatchEngine:
                         if req.status not in (COMPLETED, CANCELLED, FAILED):
                             req.status = FAILED
                             req.error = repr(exc)
+                    # 这些请求已不再运行，清理未消费的取消标记
+                    self._cancel.difference_update(active_ids)
                     self._active = []
                     self._cv.notify_all()
 
     def _admit_locked(self) -> list[str]:
-        """用排队请求把批补到固定容量，返回本轮新准入的请求 id。"""
+        """用排队请求把批补到固定容量，返回本轮新准入的请求 id。
+
+        排队请求的取消在 ``request_cancel`` 中已立即生效并移出队列，
+        因此这里准入的请求必定仍为 queued。
+        """
         admitted: list[str] = []
         while len(self._active) < self.capacity and self._queue:
             rid = self._queue.popleft()
             req = self._requests[rid]
-            if rid in self._cancel:
-                # 排队期间已受理取消：不进批、不产生任何词元，直接终态
-                self._cancel.discard(rid)
-                req.status = CANCELLED
-                req.stop_reason = "cancelled"
+            if req.status != QUEUED:  # 防御：已被即时取消
                 continue
             req.status = RUNNING
             req.started_round = self._round + 1  # 下一轮才首次执行
@@ -210,38 +314,51 @@ class BatchEngine:
         return admitted
 
     def _run_round(self, active_ids: list[str]) -> None:
+        # ---- 阶段一：锁外取输入（只读副本）----
         with self._lock:
             reqs = [self._requests[rid] for rid in active_ids]
             token_in = np.asarray([r.next_input for r in reqs], dtype=np.int64)
             hidden_in = np.vstack([r.hidden for r in reqs])
 
-        # 每轮全批仅一次 CPU 批量前向
+        # 每轮全批仅一次 CPU 批量前向。
+        # 批量前向期间不持锁：查询与取消提交都可以正常进行。
         hidden_out, logits = self.model.batch_forward(token_in, hidden_in)
         probs = self.model.softmax(logits)
 
         sampled: dict[str, int] = {}
+        proposed_hidden: dict[str, np.ndarray] = {}
         for i, req in enumerate(reqs):
-            # 各请求独立 RNG，仅按自身生成轮次消费随机数
+            # 各请求独立 RNG，仅按自身生成轮次消费随机数。
+            # RNG 仅在引擎线程使用，前向期间无并发消费者。
             token_id = int(req.rng.choice(len(probs[i]), p=probs[i]))
             sampled[req.id] = token_id
-            req.hidden = hidden_out[i]
-            req.generated.append(token_id)
-            req.next_input = token_id
+            proposed_hidden[req.id] = hidden_out[i]
 
-        finished: dict[str, str] = {}
+        # ---- 阶段二：锁内一次性发布本轮结果 ----
+        # 词元、隐状态、状态/停止原因、轮次记录与补位同临界区生效；
+        # 对外快照只在此临界区内复制，因此不存在“先见词元后撤回”。
         with self._cv:
             self._round += 1
             round_no = self._round
 
+            adopted: dict[str, bool] = {}
+            finished: dict[str, str] = {}
             for req in reqs:
                 token_id = sampled[req.id]
+                req.last_round = round_no
                 if req.id in self._cancel:
-                    # 取消优先受理：该轮已抽样的词元不计入结果
-                    req.generated.pop()
+                    # 本轮结果生效前已受理取消：丢弃候选词元，保留此前结果
                     req.status = CANCELLED
                     req.stop_reason = "cancelled"
+                    adopted[req.id] = False
                     finished[req.id] = "cancelled"
-                elif token_id == EOS_ID:
+                    continue
+
+                req.hidden = proposed_hidden[req.id]
+                req.generated.append(token_id)
+                req.next_input = token_id
+                adopted[req.id] = True
+                if token_id == EOS_ID:
                     req.status = COMPLETED
                     req.stop_reason = "eos"
                     finished[req.id] = "eos"
@@ -261,6 +378,7 @@ class BatchEngine:
                     round=round_no,
                     request_ids=list(active_ids),
                     sampled=sampled,
+                    adopted=adopted,
                     finished=finished,
                     admitted=admitted,
                     batch_size=len(active_ids),
